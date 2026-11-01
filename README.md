@@ -1,5 +1,7 @@
 # Shanny & Rev Live Puppet
 
+**Teaching resource:** [SCOPE — Build with AI. Prove it works. Pass it on.](docs/SCOPE.md), an independent StankGPT/Strange Machinery introduction to structured AI-assisted software development and verification.
+
 Private standalone live stage: one authenticated localhost Node gateway, one persistent complete-WAV OmniVoice worker, and two continuously loaded Unity puppets. Each face follows its own actual playing AudioSource. No Rhubarb, Timeline, Recorder, episode rendering or per-utterance video is used.
 
 The fresh root commit imports exactly 17 files from engine prototype commit `e1d8986477986cd2e710baa531ac111dcf43d464`; it contains no production Git history. Production assets, model weights and approved voice references remain external.
