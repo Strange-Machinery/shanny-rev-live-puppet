@@ -15,6 +15,9 @@ import {createQwenFailover,createV620ModelProbe} from './providers/qwen-failover
 import {guardOriginalMsiBlackoutRemote} from './msi-blackout-gold.mjs';
 import {PersistentWhisper} from './providers/whisper.mjs';
 import {createConversationDirector} from './conversation-director.mjs';
+import {createCohostCompletion} from './providers/cohost-completion.mjs';
+import {createCohostDirector} from './cohost-director.mjs';
+import {LiveCohostController} from './live-cohost.mjs';
 import {createBlackoutMicrodirector} from './blackout-microdirector-director.mjs';
 import {liveLoreStats} from './live-lore-index.mjs';
 import {ConversationSession} from './conversation-session.mjs';
@@ -55,10 +58,11 @@ export async function serveRealHost(config){
     await unlink(lockPath);lock=await open(lockPath,'wx');
   }
   await lock.writeFile(JSON.stringify({pid:process.pid}));
-  const children=[],logs=[];let live,session,http,voice,whisper,monitor,media,preview,donations,httpStage,httpPresentation,closed=false;
+  const children=[],logs=[];let live,session,cohost,http,voice,whisper,monitor,media,preview,donations,httpStage,httpPresentation,closed=false;
   const stopChildren=()=>{for(const child of children)if(child.exitCode===null)child.kill();};
   const close=async()=>{
     if(closed)return;closed=true;clearInterval(monitor);
+    await cohost?.close().catch(()=>{});
     await preview?.close();await donations?.close().catch(()=>{});
     await session?.stop().catch(()=>{});stopChildren();
     await httpStage?.close();
@@ -88,6 +92,13 @@ export async function serveRealHost(config){
       timeoutMs:microdirectorEnabled&&!msiBlackoutGold?24000:12000,
       maxTokens:microdirectorEnabled&&!msiBlackoutGold?384:240,
       ...(microdirectorEnabled&&!msiBlackoutGold?{temperature:0.7,topP:0.9}:{})});
+    // Cohost dialogue has its own opt-in local writer. The established
+    // donation writer/routing is unchanged; its local Qwen is emergency only.
+    const cohostComplete=config.cohost?.skyfall?createCohostCompletion({
+      skyfall:config.cohost.skyfall,fallback:localComplete,
+      allowFallback:config.cohost.allowFallback===true}):null;
+    const cohostDirector=cohostComplete?createCohostDirector({
+      complete:cohostComplete,notes,examples:config.cohost.examples||[]}):null;
     // V620 routing is opt-in, in the isolated Microdirector profile only.
     // No provider credentials, native Unity, or approved OmniVoice settings
     // are changed. The original local CPU writer remains a warm failover.
@@ -150,8 +161,9 @@ export async function serveRealHost(config){
     }
     // Per-producer/actor performance gate, not an audience-controlled stage command.
     const cameraFlipGate=createCameraFlipGate();
-    session=new ConversationSession({gateway,director,whisper,
+    session=new ConversationSession({gateway,director,cohostDirector,whisper,
       onChange:event=>{
+        cohost?.observe(event);
         if(!media)return;
         if(event.type==='line.started'){
           media.setCaption({actor:event.actor,text:event.text});
@@ -177,7 +189,7 @@ export async function serveRealHost(config){
       end:({signal})=>media.animate({id:'presentation_end',targets:['SHANNY','REV'],signal}),
       waitVisible:options=>httpPresentation?httpPresentation.waitForViewer(options):media.waitForViewer(options),
       waitRainEnd:options=>httpPresentation?httpPresentation.waitForRainEnd(options):media.waitForRainEnd(options),
-      stop:()=>media.stopAnimations()
+      stop:()=>media.stopAnimations(),clearCaption:()=>media.setCaption(null)
     }:undefined});await session.initialize();
     const player=spawn(config.player,['-force-d3d11','-screen-fullscreen','0','-videoMode',config.videoMode||'COLORBLIND','-logFile',join(root,'player.log')],
       {windowsHide:false,stdio:'ignore',env:{...process.env,LIVE_PUPPET_TOKEN:token,LIVE_PUPPET_URL:origin,
@@ -201,12 +213,13 @@ export async function serveRealHost(config){
     let monitorBusy=false;
     monitor=setInterval(async()=>{
       if(closed||monitorBusy||session.mode!=='live')return;monitorBusy=true;
-      try {const {stage}=await gateway.metrics();if(!stage||Date.now()-stage.received_unix_ms>4000||player.exitCode!==null||model.exitCode!==null)await session.stop();}
-      catch {await session.stop().catch(()=>{});}finally{monitorBusy=false;}
+      try {const {stage}=await gateway.metrics();if(!stage||Date.now()-stage.received_unix_ms>4000||player.exitCode!==null||model.exitCode!==null&&!cohost?.enabled){
+        if(cohost?.active)await cohost.disable({reason:'stage_disconnected'});else await session.stop();}}
+      catch {if(cohost?.active)await cohost.disable({reason:'stage_disconnected'}).catch(()=>{});else await session.stop().catch(()=>{});}finally{monitorBusy=false;}
     },1000);
     let manualRainArming=false;
     const action=async data=>{
-      if(data.action==='status')return {...session.status(),
+      if(data.action==='status')return {...session.status(),cohost:cohost?.status()||null,
         qwen:preferV620?v620Model+' (V620 primary; MSI CPU backup)':modelName+' (local CPU)',
         qwen_backend:preferV620?complete.status():{preferred:'msi',last_route:'msi',last_reason:'none'},
         performance_mode:performanceMode,
@@ -247,6 +260,12 @@ export async function serveRealHost(config){
         preview_url:preview?'http://127.0.0.1:'+preview.port+'/#key='+preview.token:null};
       if(data.action==='media-http-status')return httpStage?.info()||{enabled:false};
       if(data.action?.startsWith('media-')){if(!media)throw new Error('Stage feed not configured');return media.viewer(data);}
+      if(data.action==='cohost-enable'){donations.assertCanPauseForCohost();return cohost.enable();}
+      if(data.action==='cohost-disable')return cohost.disable({cohost_session:data.cohost_session});
+      if(data.action==='cohost-event')return cohost.event(data);
+      if(data.action==='cohost-audio')return cohost.audio(data);
+      if(cohost?.active&&['animate','rain-now','donation-enable','donate','transcript','arm'].includes(data.action))
+        throw new Error('Mute the cohost microphone before switching show modes');
       if(data.action==='animations')return animations.menu();
       if(data.action==='animate'){if(session.mode!=='live')await session.arm();return animations.play(data);}
       if(data.action==='rain-now'){
@@ -280,8 +299,9 @@ export async function serveRealHost(config){
       }
       if(data.action==='donation-mode')return donations.setMode(data.make_it_rain);
       if(data.action==='donation-stop')return donations.stop();
-      if(data.action==='silence')return donations.queue.enabled?donations.silence():session.silence();
+      if(data.action==='silence')return cohost?.enabled?cohost.silence():donations.queue.enabled?donations.silence():session.silence();
       if(data.action==='stop'){animations.stop();
+        if(cohost?.active)await cohost.disable({reason:'stop'});
         if(donations)await donations.stop();else await session.stop();
         return {stopped:true};}
       if(data.action==='arm'){
@@ -309,6 +329,11 @@ export async function serveRealHost(config){
     donations=new LiveDonations({directory:join(root,'donation-intake'),config:donationConfig,
       host:async data=>data.action==='stop'?(await session.stop(),{stopped:true}):
         data.action==='silence'?session.silence():action(data)});
+    cohost=new LiveCohostController({session,director:cohostDirector,
+      quietMs:config.cohost?.quietMs,leaseMs:config.cohost?.leaseMs,
+      replyStartMs:config.cohost?.replyStartMs,
+      pauseDonations:()=>donations.pauseForCohost(),
+      onGate:gate=>{media?.setCohostGate(gate);httpStage?.setCohostGate(gate);}});
     if(media)preview=await serveRemotePanel({action,publicOrigin:'http://127.0.0.1',
       allowLocalPreview:true,scratch:join(root,'preview'),httpStage,
       viewerKey:loadOrCreateViewerKey(join(root,'obs-viewer-key.local.json'))});
@@ -323,11 +348,11 @@ export async function serveRealHost(config){
       if(req.method!=='POST'||req.url!=='/action'){res.writeHead(404);res.end();return;}
       const chunks=[];let size=0;for await(const chunk of req){size+=chunk.length;if(size>64000)throw new Error('Request exceeds limit');chunks.push(chunk);}
       const data=JSON.parse(Buffer.concat(chunks).toString('utf8'));
-      if(data.action!=='stop'&&revision!==session.revision)throw new Error('Request cancelled by Stop');
+      if(!['stop','status'].includes(data.action)&&!data.action?.startsWith('cohost-')&&revision!==session.revision)throw new Error('Request cancelled by Stop');
       const result=await action(data);
       res.writeHead(200,{'Content-Type':'application/json','Cache-Control':'no-store'});res.end(JSON.stringify(result));
     })().catch(error=>{if(!res.headersSent)res.writeHead(409,{'Content-Type':'application/json'});res.end(JSON.stringify({error:error.message}));});});
     await new Promise((r,j)=>{http.once('error',j);http.listen(0,'127.0.0.1',r);});
-    return {port:http.address().port,token,action,gateway,session,close:async()=>{clearInterval(monitor);await close();}};
+    return {port:http.address().port,token,action,gateway,session,cohost,close:async()=>{clearInterval(monitor);await close();}};
   }catch(error){await close();throw new Error(phase.replace(/\.+$/,'')+': '+error.message,{cause:error});}
 }

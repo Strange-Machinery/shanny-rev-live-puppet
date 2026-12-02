@@ -1,5 +1,6 @@
 import {HTTP_STAGE_BASE, stageEndpoint, validEpoch, validateManifest, selectLiveStart,
-  playbackCounters, waitForMediaEvent, sanitizePresentation, presentationAt} from './http-stage-protocol.js';
+  playbackCounters, waitForMediaEvent, sanitizePresentation, presentationAt,
+  cohostTimelineAudioAllowed} from './http-stage-protocol.js';
 
 /**
  * A same-origin MSE receiver. Fetch success is never reported as video readiness.
@@ -33,6 +34,7 @@ export class HttpStagePlayer {
     this.seenRainEvents = new Set();
     this.totalDecodedFrames = 0;
     this.lastRawFrames = null;
+    this.cohostGateSeen = false;
   }
 
   get isReady() {
@@ -127,6 +129,7 @@ export class HttpStagePlayer {
       this.lastRawFrames = null;
     }
     this.manifest = manifest;
+    if (Object.prototype.hasOwnProperty.call(manifest, 'cohost_gate')) this.cohostGateSeen = true;
     if (manifest.state !== 'live') {
       if (this.mediaSource || this.connected) this.flushMedia();
       this.onStatus({stopped: 'Stage stopped', disabled: 'HTTP stage is disabled',
@@ -136,6 +139,9 @@ export class HttpStagePlayer {
     }
     if (!this.MediaSourceClass.isTypeSupported(manifest.mime_type))
       throw new Error('This OBS browser cannot decode the producer HTTP codec');
+    // Apply authoritative human-priority control immediately, including while
+    // init/media fetch is pending; do not wait for decoded-frame progress.
+    this.emitTimeline(this.video.currentTime || 0);
     void this.pump();
   }
 
@@ -311,9 +317,18 @@ export class HttpStagePlayer {
     const events = this.manifest.presentation_events || [];
     const selected = presentationAt(events, currentTime);
     const status = selected ? sanitizePresentation(selected.presentation) : sanitizePresentation({available: false});
+    if (Object.prototype.hasOwnProperty.call(status, 'cohost_gate') || status.popup?.type === 'cohost')
+      this.cohostGateSeen = true;
+    const audioAllowed = cohostTimelineAudioAllowed(this.manifest.cohost_gate,
+      status.cohost_gate, this.cohostGateSeen);
+    status.cohost_audio_allowed = audioAllowed;
+    if (!audioAllowed) status.caption = null;
     status.available = this.connected && status.available;
     this.lastPresentation = status;
+    if (!audioAllowed) this.video.muted = true;
     this.onPresentation(status.presentation_visible && status.available, status);
+    // A legacy presentation callback cannot override this transport gate.
+    if (!audioAllowed) this.video.muted = true;
     for (const event of events) {
       if (!Number.isFinite(event.media_time) || event.media_time > currentTime || event.media_time < 0) continue;
       const presentation = sanitizePresentation(event.presentation);

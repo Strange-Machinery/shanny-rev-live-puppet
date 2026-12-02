@@ -12,7 +12,7 @@ export class StagePlayer {
   async api(body){
     const response=await fetch('/api/media',{method:'POST',headers:{
       Authorization:'Bearer '+this.key,'Content-Type':'application/json'
-    },body:JSON.stringify(body),redirect:'error',cache:'no-store'});
+    },body:JSON.stringify(body),signal:AbortSignal.timeout(3000),redirect:'error',cache:'no-store'});
     const data=await response.json();
     if(!response.ok)throw new Error(data.error||'Stage connection unavailable');
     return data;

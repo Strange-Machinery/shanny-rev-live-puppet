@@ -15,6 +15,38 @@ export function validEpoch(value) {
   return typeof value === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(value);
 }
 
+/** Only these public controls may leave the private cohost controller. */
+export function sanitizeCohostGate(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value) ||
+      typeof value.enabled !== 'boolean' || typeof value.allow_audio !== 'boolean' ||
+      !Number.isSafeInteger(value.generation) || value.generation < 0) return null;
+  return {enabled: value.enabled, generation: value.generation, allow_audio: value.allow_audio};
+}
+
+export function validateCohostGate(value, previous = null) {
+  const gate = sanitizeCohostGate(value);
+  if (!gate || Object.keys(value).length !== 3 ||
+      Object.keys(value).some(key => !['enabled', 'generation', 'allow_audio'].includes(key)))
+    throw new Error('Invalid public cohost audio gate');
+  if (previous && gate.generation < previous.generation)
+    throw new Error('Stale cohost audio generation');
+  return Object.freeze(gate);
+}
+
+/**
+ * A live control decision also applies to delayed recorded media. An older
+ * enabled generation cannot become audible after a newer reply or mode change.
+ * Once configured, a missing/malformed gate fails closed until both clocks
+ * carry the same valid generation. A matching disabled legacy frame may play.
+ */
+export function cohostTimelineAudioAllowed(live, recorded, seen = false) {
+  const current = sanitizeCohostGate(live), frame = sanitizeCohostGate(recorded);
+  if (!seen && live === undefined && recorded === undefined) return true;
+  if (!current || !frame || current.generation !== frame.generation ||
+      current.enabled !== frame.enabled) return false;
+  return !current.enabled || current.allow_audio && frame.allow_audio;
+}
+
 /** Public overlay fields only; never serialize the complete producer status. */
 export function sanitizePresentation(status = {}) {
   const visible = status.presentation_visible === true;
@@ -23,8 +55,12 @@ export function sanitizePresentation(status = {}) {
   const output = {available: status.available !== false, presentation_visible: visible,
     presentation_mode: mode, presentation_nonce: nonce, popup: null, caption: null,
     rain_audio: ['pending', 'playing', 'ended', 'failed'].includes(status.rain_audio) ? status.rain_audio : null};
+  // Preserve an explicit invalid/missing value as null so it cannot silently
+  // restore pre-cohost legacy behavior in the receiver.
+  if (Object.prototype.hasOwnProperty.call(status, 'cohost_gate'))
+    output.cohost_gate = sanitizeCohostGate(status.cohost_gate);
   const popup = status.popup;
-  if (popup && ['hotmic', 'donation', 'test', 'celebration'].includes(popup.type)) {
+  if (popup && ['hotmic', 'cohost', 'donation', 'test', 'celebration'].includes(popup.type)) {
     output.popup = {type: popup.type};
     if (['test', 'donation'].includes(popup.type) && typeof popup.message === 'string')
       output.popup.message = popup.message.slice(0, 1000);

@@ -9,6 +9,43 @@ import {readJson} from './http-json.mjs';
 import {createHttpStageRoutes} from './http-stage-routes.mjs';
 import {createHttpStageProxy} from './http-stage-proxy.mjs';
 
+// Even the private control page only needs a bounded state projection. Keep
+// recognizer text, source paths, provider payloads and arbitrary errors local.
+function cohostView(value){
+  if(!value||typeof value!=='object'||Array.isArray(value))return null;
+  const result={};
+  for(const key of ['available','configured','enabled','muted','human_speaking',
+    'accepted','stale','duplicate','silenced','waiting_for_tts','transcribed'])
+    if(typeof value[key]==='boolean')result[key]=value[key];
+  if(typeof value.cohost_session==='string'&&/^[A-Za-z0-9_-]{1,80}$/.test(value.cohost_session))
+    result.cohost_session=value.cohost_session;
+  else if(value.cohost_session===null)result.cohost_session=null;
+  if(['off','starting','listening','hearing','transcribing','thinking','speaking','suspended'].includes(value.state))
+    result.state=value.state;
+  const errors=['start_failed','interruption_failed','microphone_disconnected','transcription_failed',
+    'response_failed','stage_stopped','stage_disconnected','speech_timeout','response_expired'];
+  if(value.error_code===null||errors.includes(value.error_code))result.error_code=value.error_code;
+  for(const [group,keys] of Object.entries({
+    counts:['utterances','replies','interruptions','stale','transcription_failures'],
+    config:['quiet_ms','heartbeat_ms','lease_ms','max_audio_ms','reply_start_ms']})){
+    if(value[group]&&typeof value[group]==='object'){
+      result[group]={};for(const key of keys){const n=value[group][key];
+        if(Number.isSafeInteger(n)&&n>=0&&n<=1e9)result[group][key]=n;}
+    }
+  }
+  const p=value.provider;
+  if(p&&typeof p==='object'){
+    result.provider={};
+    if(p.primary==='skyfall')result.provider.primary='skyfall';
+    if(typeof p.fallback_enabled==='boolean')result.provider.fallback_enabled=p.fallback_enabled;
+    if(['none','skyfall','qwen-fallback'].includes(p.last_route))result.provider.last_route=p.last_route;
+    if(['none','cancelled','timeout','unavailable','malformed','busy','input'].includes(p.last_error))result.provider.last_error=p.last_error;
+    for(const key of ['fallback_count','completed','max_lines','max_words_per_line'])
+      if(Number.isSafeInteger(p[key])&&p[key]>=0&&p[key]<=1e9)result.provider[key]=p[key];
+  }
+  return result;
+}
+
 export async function serveRemotePanel({action, publicOrigin, scratch, token=randomBytes(32).toString('hex'), port=0,allowLocalPreview=false,viewerKey,httpStage,httpStageProxy}) {
   const origin=new URL(publicOrigin);
   if((origin.protocol!=='https:'&&!(allowLocalPreview&&origin.protocol==='http:'&&origin.hostname==='127.0.0.1'))||origin.username||origin.password||origin.pathname!=='/'||origin.search||origin.hash||token.length<32)
@@ -19,7 +56,7 @@ export async function serveRemotePanel({action, publicOrigin, scratch, token=ran
   const httpRoutes=httpStage?createHttpStageRoutes({media:httpStage}):null;
   for(const [route,file,type] of [['/','index.html','text/html'],['/stage','stage.html','text/html'],['/stage-player.js','stage-player.js','text/javascript'],['/stage-page.js','stage-page.js','text/javascript'],['/panel.js','panel.js','text/javascript'],['/mic-worklet.js','mic-worklet.js','text/javascript'],['/panel.css','panel.css','text/css'],['/stage.css','stage.css','text/css']])
     assets.set(route,{body:await readFile(new URL('./remote-web/'+file,import.meta.url)),type});
-  for(const file of ['popup-view.js','http-stage-player.js','http-stage-protocol.js','local-media-publisher.js'])
+  for(const file of ['popup-view.js','http-stage-player.js','http-stage-protocol.js','local-media-publisher.js','cohost-mic.js','cohost-panel.js'])
     assets.set('/'+file,{body:await readFile(new URL('./remote-web/'+file,import.meta.url)),type:'text/javascript'});
   assets.set('/watch',assets.get('/stage'));
   // Source-painted transparent 12-cel assets are producer-installed, not
@@ -42,7 +79,7 @@ export async function serveRemotePanel({action, publicOrigin, scratch, token=ran
   assets.set('/message-scroll.js',{body:await readFile(new URL('./remote-web/message-scroll.js',import.meta.url)),
     type:'text/javascript'});
   await mkdir(scratch,{recursive:true});
-  let closed=false,busy=false,revision=0,lease=0,lastInterruption='stop';
+  let closed=false,busy=false,revision=0,lease=0,lastInterruption='stop',cohostUploads=0;
   const halt=async()=>{revision++;lastInterruption='stop';lease=0;await action({action:'stop'});};
   const timer=setInterval(()=>{
     if(!lease||Date.now()<=lease)return;
@@ -115,13 +152,69 @@ export async function serveRemotePanel({action, publicOrigin, scratch, token=ran
         return send(200,{mode:s.mode,whisper:s.whisper_available,qwen:s.qwen,speech:s.speech,
           busy:s.turn_busy||s.conversation_busy||s.active_audio>0,kind:'REMOTE_TESTING',production_ready:false,
             real_characters:Boolean(s.real_characters),history:s.history||[],error:s.error||'',latency:s.latency||null,
-              microdirector:s.microdirector||null,media:s.media||null,donations:s.donations||null});
+              microdirector:s.microdirector||null,media:s.media||null,donations:s.donations||null,
+              cohost:cohostView(s.cohost)});
       }
       if(req.method!=='POST'||req.url!=='/api/action')return send(404,{error:'Unavailable.'});
       if(!String(req.headers['content-type']).startsWith('application/json'))return send(415,{error:'JSON required.'});
       let size=0;const chunks=[];
       for await(const chunk of req){size+=chunk.length;if(size>4_000_000)throw new Error('Request exceeds limit');chunks.push(chunk);}
       const input=JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      if(input&&typeof input.action==='string'&&input.action.startsWith('cohost-')){
+        const fields={
+          'cohost-enable':['action'],
+          'cohost-disable':['action','cohost_session'],
+          'cohost-event':['action','cohost_session','event','utterance_id','sequence'],
+          'cohost-audio':['action','cohost_session','utterance_id','sequence','audio']
+        }[input.action];
+        const validId=value=>typeof value==='string'&&/^[A-Za-z0-9_-]{1,80}$/.test(value);
+        if(Array.isArray(input)||!fields||Object.keys(input).some(k=>!fields.includes(k)))
+          return send(400,{error:'Unsupported cohost input.'});
+        if(input.action!=='cohost-enable'&&!(input.action==='cohost-disable'&&input.cohost_session===undefined)&&!validId(input.cohost_session))
+          return send(400,{error:'A current cohost session is required.'});
+        if(input.action==='cohost-enable'){
+          const captured=++revision;lease=0;lastInterruption='cohost';
+          const result=await action({action:'cohost-enable'});
+          if(closed||captured!==revision){
+            if(result?.cohost_session)await action({action:'cohost-disable',cohost_session:result.cohost_session});
+            return send(409,{error:'Cohost start cancelled.'});
+          }
+          return send(200,cohostView(result));
+        }
+        if(input.action==='cohost-disable'){
+          revision++;lease=0;lastInterruption='stop';
+          return send(200,cohostView(await action(input)));
+        }
+        if(input.action==='cohost-event'){
+          if(!['heartbeat','microphone-lost','speech-start','speech-end'].includes(input.event))
+            return send(400,{error:'Unsupported cohost event.'});
+          if(['heartbeat','microphone-lost'].includes(input.event)&&
+            (input.sequence!==undefined||input.utterance_id!==undefined))
+            return send(400,{error:'Unsupported cohost event fields.'});
+          if(['speech-start','speech-end'].includes(input.event)&&
+            (!validId(input.utterance_id)||!Number.isSafeInteger(input.sequence)||input.sequence<1))
+            return send(400,{error:'Invalid cohost utterance.'});
+          return send(200,cohostView(await action(input)));
+        }
+        if(!validId(input.utterance_id)||!Number.isSafeInteger(input.sequence)||input.sequence<1||
+          typeof input.audio!=='string'||!input.audio.length||!/^[A-Za-z0-9+/]+={0,2}$/.test(input.audio))
+          return send(400,{error:'Invalid cohost audio.'});
+        if(cohostUploads>=2)return send(409,{error:'A cohost transcription is still finishing.'});
+        const bytes=Buffer.from(input.audio,'base64');
+        if(bytes.length>2_900_000||inspectWav(bytes,{allowedSampleRates:[16000,22050,24000,32000,44100,48000,96000]}).duration_ms>15000)
+          return send(400,{error:'Cohost audio exceeds 15 seconds.'});
+        cohostUploads++;let folder;
+        try{
+          folder=await mkdtemp(join(scratch,'cohost-'));
+          const audioPath=join(folder,'utterance.wav');await writeFile(audioPath,bytes,{mode:0o600});
+          const result=await action({action:'cohost-audio',cohost_session:input.cohost_session,
+            utterance_id:input.utterance_id,sequence:input.sequence,audioPath});
+          // Never serialize a recognizer/provider result or private transcript.
+          return send(200,{accepted:result?.accepted===true,stale:result?.stale===true,
+            transcribed:result?.transcribed===true,
+            ...(result?.error_code==='transcription_failed'?{error_code:'transcription_failed'}:{})});
+        }finally{if(folder)await rm(folder,{recursive:true,force:true});cohostUploads--;}
+      }
       if(!input||Array.isArray(input)||Object.keys(input).some(k=>!['action','text','audio','id','target','context','catalogRevision','make_it_rain'].includes(k))||input.make_it_rain!==undefined&&typeof input.make_it_rain!=='boolean')return send(400,{error:'Unsupported input.'});
       if(input.action==='stop'){await halt();return send(200,{stopped:true});}
       if(input.action==='donation-stop'){

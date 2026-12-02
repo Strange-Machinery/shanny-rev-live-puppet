@@ -41,6 +41,7 @@ export class LiveDonations {
   }catch(error){this.ledger.close();throw error;}
   this.sources=new Map();this.factories=factories;
   this.make_it_rain=false;this.closed=false;this.lastError='';
+  this.revision=0;this.enabling=false;this.stopping=0;this.pausing=false;
   // Non-PII diagnostics: operator can distinguish a dashboard mock alert
   // that NEVER hit the paid-event source from a real adapter event.
   this.providerCounters=Object.fromEntries(PROVIDERS.map(provider=>[provider,
@@ -129,21 +130,61 @@ export class LiveDonations {
  }
  async enable({make_it_rain=false}={}){
   if(this.closed)throw new Error('Donation coordinator closed');
-  this.setMode(make_it_rain);
-  await this._configuredSources();
-  if(!this.sources.size)throw new Error('No donation provider is connected. Configure the producer account first.');
-  await this.queue.enable();
-  // A provider failure cannot silently rearm or authorize another feed.
-  for(const [provider,source] of this.sources){
-   try{await source.start();}
-   catch(error){this.queue.setProviderStatus(provider,'error');this.lastError=provider+' connection failed: '+error.message;}
-  }
-  return this.status();
+  if(this.enabling||this.stopping||this.pausing)throw new Error('Donation mode is still changing');
+  this.enabling=true;
+  const revision=++this.revision;
+  const current=()=>!this.closed&&revision===this.revision;
+  const check=()=>{if(!current())throw new Error('Donation enable was cancelled by STOP or mode change');};
+  try{
+   this.setMode(make_it_rain);
+   await this._configuredSources();check();
+   if(!this.sources.size)throw new Error('No donation provider is connected. Configure the producer account first.');
+   await this.queue.enable();check();
+   // A provider failure cannot silently rearm or authorize another feed.
+   for(const [provider,source] of this.sources){
+    check();
+    try{await source.start();}
+    catch(error){
+     if(!current()){await source.stop().catch(()=>{});check();}
+     this.queue.setProviderStatus(provider,'error');this.lastError=provider+' connection failed: '+error.message;
+    }
+    if(!current()){
+     // start() may have completed after STOP's earlier disconnect. Close
+     // only that source; stale startup never owns the character stage.
+     await source.stop().catch(()=>{});check();
+    }
+   }
+   return this.status();
+  }finally{this.enabling=false;}
+ }
+ assertCanPauseForCohost(){
+  if(this.closed)throw new Error('Donation coordinator closed');
+  if(this.enabling||this.stopping||this.pausing||this.queue.enabling||
+     this.queue.stopping||this.queue.interruption)
+   throw new Error('Finish the current donation mode transition before starting cohosts');
+  if(this.queue.status().inflight)
+   throw new Error('Finish the current paid performance before starting cohosts');
+ }
+ async pauseForCohost(){
+  this.assertCanPauseForCohost();
+  this.revision++;this.pausing=true;
+  // Revoke admission and dispatcher ownership BEFORE the first awaited
+  // provider disconnect. Already accepted queued purchases stay on disk.
+  this.queue.pause();
+  try{
+   for(const source of this.sources.values())await source.stop().catch(()=>{});
+   return this.status();
+  }finally{this.pausing=false;}
  }
  async stop(){
-  // Disconnect feeds before muting so in-flight events cannot rearm playback.
-  for(const source of this.sources.values())await source.stop().catch(()=>{});
-  await this.queue.stop();return this.status();
+  this.revision++;this.stopping++;
+  this.queue.pause();
+  try{
+   // Provider disconnect may take time; no new payment can dispatch while
+   // it is pending. Explicit STOP retains its existing host-stop behavior.
+   for(const source of this.sources.values())await source.stop().catch(()=>{});
+   await this.queue.stop();return this.status();
+  }finally{this.stopping--;}
  }
  async silence(){
   if(!this.queue.enabled)return {silenced:true,waiting_for_tts:false,...this.status()};

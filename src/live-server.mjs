@@ -97,10 +97,21 @@ export function createLiveServer({ provider, token, host = '127.0.0.1', port = 8
     return event;
   }
 
+  function cancelJob(job) {
+    if (!job) return;
+    job.cancelled = true;
+    // Cooperative providers can stop their owned request. The existing
+    // resident OmniVoice worker does not implement CANCEL, so retain the
+    // serial worker slot until generate() actually settles in that case.
+    job.abort.abort();
+  }
+
   function invalidate(type) {
     epoch++;
     counters.cancelled += queue.length;
+    for (const job of queue) { job.cancelCounted = true; cancelJob(job); }
     queue.length = 0;
+    cancelJob(active);
     clips.clear();
     prepared.clear();
     jobs.clear();
@@ -143,7 +154,7 @@ export function createLiveServer({ provider, token, host = '127.0.0.1', port = 8
       try {
         const generated = await provider.generate({
           id: job.id, actor: job.actor, text: job.text, mood:job.mood, voiceCode:job.voice_code,
-          prepareOnly: job.prepareOnly
+          prepareOnly: job.prepareOnly, signal: job.abort.signal
         });
         const wav = Buffer.from(generated.wav ?? generated);
         const meta = inspectWav(wav);
@@ -180,9 +191,13 @@ export function createLiveServer({ provider, token, host = '127.0.0.1', port = 8
         emit('speech.failed', { id: job.id, actor: job.actor,
           reason: error instanceof Error ? error.message.slice(0, 240) : 'Unknown voice failure' });
       } finally {
-        active = null;
-        running = false;
-        pump();
+        // Only the request that owns this slot may release it. A late
+        // completion must never clear a newer request or change mute state.
+        if (active === job) {
+          active = null;
+          running = false;
+          pump();
+        }
       }
     })();
   }
@@ -327,7 +342,7 @@ export function createLiveServer({ provider, token, host = '127.0.0.1', port = 8
       const job = { id, actor: body.actor, text: body.text.trim(), mood,
         ...(body.voice_code?{voice_code:body.voice_code}:{}),
         delivery: body.delivery || 'queue', prepareOnly: body.prepare_only === true,
-        cancelled: false, epoch, submittedAt: performance.now() };
+        cancelled: false, abort: new AbortController(), epoch, submittedAt: performance.now() };
       queue.push(job);
       jobs.set(id, job);
       if (jobs.size > 256) jobs.delete(jobs.keys().next().value);
@@ -388,7 +403,7 @@ export function createLiveServer({ provider, token, host = '127.0.0.1', port = 8
       if (job.cancelled) {
         json(res, 200, { status: 'already_discarded' }); return;
       }
-      job.cancelled = true;
+      cancelJob(job);
       const index = queue.indexOf(job);
       if (index >= 0) {
         queue.splice(index, 1);
@@ -435,8 +450,12 @@ export function createLiveServer({ provider, token, host = '127.0.0.1', port = 8
     async close() {
       closed = true;
       epoch++;
+      for (const job of queue) cancelJob(job);
       queue.length = 0;
+      cancelJob(active);
       clips.clear();
+      prepared.clear();
+      jobs.clear();
       await new Promise(resolve => server.close(resolve));
       await provider.close?.();
     },

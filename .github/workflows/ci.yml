@@ -42,6 +42,8 @@ jobs:
           python-version: '3.12'
       - name: Approved voice catalog selection and intensity tests
         run: python -m unittest discover -s python -p test_live_episode_delivery.py -v
+      - name: Cohost microphone format and transcription boundary
+        run: python -m unittest discover -s python -p test_cohost_whisper.py -v
       - name: Offline UI and VAD tests (Windows)
         if: runner.os == 'Windows'
         run: python -m unittest discover -s python -p test_offline.py -v

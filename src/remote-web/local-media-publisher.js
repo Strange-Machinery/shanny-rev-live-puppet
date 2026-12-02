@@ -1,4 +1,5 @@
-import {HTTP_STAGE_BASE, stageEndpoint, validEpoch, sanitizePresentation} from './http-stage-protocol.js';
+import {HTTP_STAGE_BASE, stageEndpoint, validEpoch, sanitizePresentation,
+  cohostTimelineAudioAllowed} from './http-stage-protocol.js';
 
 const INPUT_TYPES = [
   'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
@@ -58,6 +59,7 @@ export class LocalMediaPublisher {
     this.stopTask = null;
     this.rainPlayback = null;
     this.recordedRainNonce = null;
+    this.cohostGateSeen = false;
   }
 
   async request(route, {body, query, signal, binary = false} = {}) {
@@ -205,7 +207,10 @@ export class LocalMediaPublisher {
   syncProgramGains() {
     // Monitoring and program audio are separate. A silent local ingest must
     // still deliver its authorized program to Buff. No node reaches speakers.
-    const active = this.presentation.available &&
+    const gate = this.presentation.cohost_gate;
+    const allowed = cohostTimelineAudioAllowed(gate, gate, this.cohostGateSeen) &&
+      (this.presentation.popup?.type !== 'cohost' || gate?.enabled === true);
+    const active = allowed && this.presentation.available &&
       (this.continuousAudio || this.presentation.presentation_visible);
     for (const {gain, kind} of this.programGains)
       gain.gain.value = active && (kind !== 'rain' || this.presentation.presentation_mode === 'rain') ? 1 : 0;
@@ -213,6 +218,8 @@ export class LocalMediaPublisher {
 
   setPresentation(status) {
     const next = sanitizePresentation(status);
+    if (Object.prototype.hasOwnProperty.call(next, 'cohost_gate') || next.popup?.type === 'cohost')
+      this.cohostGateSeen = true;
     if (this.rainPlayback?.nonce !== next.presentation_nonce) this.rainPlayback = null;
     // Native polling can lag the local element's play/ended events. Preserve
     // actual source playback facts instead of regressing to a stale "pending".

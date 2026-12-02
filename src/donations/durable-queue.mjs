@@ -105,6 +105,7 @@ export class DurableDonationQueue {
     this.enabled=false;this.closed=false;this.scope=null;
     this.revision=0;this.task=null;this.lastError='';
     this.interruptEpoch=0;this.silencing=false;this.interruption=null;
+    this.enabling=false;this.stopping=0;this.stopRevision=-1;
     if(this.recoveredStarted)saveAtomic(this.path,this.items);
   }
   status() {
@@ -122,26 +123,45 @@ export class DurableDonationQueue {
   async enable() {
     if(this.closed)throw new Error('Queue is closed');
     if(this.enabled)return this.status();
+    if(this.enabling)throw new Error('Donation enable is already pending');
+    this.enabling=true;
     const revision=++this.revision;
-    // ONLY a direct operator request may invoke host arm().
-    const scope=await this.host({action:'arm'});
-    validateScope(scope);
-    if(revision!==this.revision||this.closed) {
-      await this.host({action:'stop'});
-      throw new Error('Donation enable was cancelled by STOP');
+    try {
+      // ONLY a direct operator request may invoke host arm().
+      const scope=await this.host({action:'arm'});
+      validateScope(scope);
+      if(revision!==this.revision||this.closed) {
+        // A genuine sticky STOP still cancels a late arm. A mode handoff
+        // merely revokes this queue's ownership; its stale cleanup must not
+        // stop the new controller. The coordinator denies handoff until a
+        // pending enable/stop transition has actually settled.
+        if(this.closed||this.stopRevision===this.revision)await this._stopHost();
+        throw new Error('Donation enable was cancelled by STOP or mode change');
+      }
+      this.scope=Object.freeze({session_id:scope.session_id,mode_epoch:scope.mode_epoch});
+      this.enabled=true;this.lastError='';this._signal();this._kick();
+      return this.status();
+    } finally {
+      this.enabling=false;
     }
-    this.scope=Object.freeze({session_id:scope.session_id,mode_epoch:scope.mode_epoch});
-    this.enabled=true;this.lastError='';this._signal();this._kick();
-    return this.status();
+  }
+  /** Revoke queue ownership without changing the shared character stage. */
+  pause() {
+    this.enabled=false;this.scope=null;this.revision++;this.silencing=false;
+    this._signal();return this.status();
+  }
+  async _stopHost() {
+    this.stopping++;
+    try {await this.host({action:'stop'});}
+    finally {this.stopping--;}
   }
   /**
    * STOP is sticky. Already started work is never retried. Pending work is
    * preserved but cannot resume until the operator explicitly calls enable().
    */
   async stop() {
-    this.enabled=false;this.scope=null;this.revision++;this.silencing=false;
-    this._signal();
-    await this.host({action:'stop'});
+    this.pause();this.stopRevision=this.revision;
+    await this._stopHost();
     return this.status();
   }
   /**
@@ -209,10 +229,12 @@ export class DurableDonationQueue {
   _current(revision){return this.enabled&&!this.closed&&revision===this.revision;}
   _kick() {
     if(this.task||!this.enabled||!this.items.some(row=>row.state==='queued'))return;
+    const revision=this.revision;
     this.task=this._drain().catch(async error=>{
-      this.enabled=false;this.scope=null;this.revision++;
+      if(!this._current(revision))return;
+      this.pause();this.stopRevision=this.revision;
       this.lastError=error.message;this._signal();
-      await this.host({action:'stop'}).catch(()=>{});
+      await this._stopHost().catch(()=>{});
     }).finally(()=>{
       this.task=null;
       if(this.enabled&&this.items.some(row=>row.state==='queued'))this._kick();
@@ -248,7 +270,7 @@ export class DurableDonationQueue {
     while(this._current(revision)) {
       const row=this.items.find(value=>value.state==='queued');
       if(!row)return;
-      if(!await this._waitReady(revision))return;
+      if(!await this._waitReady(revision)||!this._current(revision))return;
       row.state='started';
       // Crash safe: persist before an uncertain network/action attempt.
       saveAtomic(this.path,this.items);this._signal();
@@ -273,8 +295,8 @@ export class DurableDonationQueue {
   }
   async close() {
     if(this.closed)return;
-    this.closed=true;this.enabled=false;this.scope=null;this.revision++;
-    await this.host({action:'stop'}).catch(()=>{});
+    this.closed=true;this.pause();this.stopRevision=this.revision;
+    await this._stopHost().catch(()=>{});
     if(this.task)await this.task;
   }
 }

@@ -12,6 +12,10 @@ export function popupView(status){
     visible:true,kind:'hotmic',heading:'LIVE RESPONSE',
     donor:'',amount:'',message:''
   };
+  if(p.type==='cohost')return {
+    visible:true,kind:'hotmic',heading:'LIVE COHOSTS',
+    donor:'',amount:'',message:''
+  };
   if(p.type==='celebration')return {
     visible:true,kind:'celebration',heading:'MEMBERSHIP BOMB · MAKE IT RAIN',
     donor:'',amount:'',message:''

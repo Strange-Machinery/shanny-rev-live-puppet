@@ -7,8 +7,9 @@ import {RAIN_CUE_DURATION_MS,RAIN_DANCE_MIN_MS,RAIN_SEAT_SETTLE_MS} from './rain
 
 /** One conversation turn at a time. Only actual playback receipts advance speech. */
 export class ConversationSession {
-  constructor({gateway,director,whisper,presentation,onChange=()=>{},now=Date.now,pause=delay}) {
-    Object.assign(this,{gateway,director,whisper,presentation,onChange,now,pause});
+  constructor({gateway,director,cohostDirector,whisper,presentation,onChange=()=>{},now=Date.now,pause=delay}) {
+    Object.assign(this,{gateway,director,cohostDirector,whisper,presentation,onChange,now,pause});
+    this.cohostActive=false;
     this.mode='muted';this.epoch=0;this.revision=0;this.history=[];this.hinges=[];this.trace=[];this.lastAudienceAddress=null;this.cursor=0;this.turn=null;this.error='';this.lastTiming=null;
   }
   async initialize(){await this.gateway.panic();this.scope=await this.gateway.status();this.cursor=this.scope.cursor;}
@@ -33,13 +34,14 @@ export class ConversationSession {
    * continuations, panic the voice gateway, then re-arm the same operator
    * session for the next TTS. No old turn may release or commit a line.
    */
-  async silence(){
+  async silence({keepPresentation=false}={}){
     const wasLive=this.mode==='live';
     const revision=++this.revision;
     this.epoch++;
     this.mode=wasLive?'silencing':'muted';
     this.turn?.abort.abort();this.turn=null;
-    this.presentation?.stop();
+    if(keepPresentation&&this.cohostActive)this.presentation?.clearCaption?.();
+    else this.presentation?.stop();
     try {
       await this.gateway.panic();
       if(!wasLive||revision!==this.revision)return {silenced:true,waiting_for_tts:false};
@@ -132,10 +134,12 @@ export class ConversationSession {
   }
   async submit({kind,text,audioPath,session_id,mode_epoch,make_it_rain=false,donation}){
     if(this.mode!=='live'||this.turn||session_id!==this.scope.session_id||mode_epoch!==this.epoch)throw new Error('Stopped, stale, or busy conversation');
-    if(!['donation','microphone'].includes(kind))throw new Error('Unknown response kind');
+    if(!['donation','microphone','cohost'].includes(kind))throw new Error('Unknown response kind');
+    if(kind==='cohost'&&(!this.cohostActive||!this.cohostDirector))throw new Error('Cohost mode is not active');
+    if(kind!=='cohost'&&this.cohostActive)throw new Error('The cohost microphone owns the conversation');
     if(typeof make_it_rain!=='boolean')throw new Error('Make it rain must be a checkbox choice');
     if(make_it_rain&&!this.presentation)throw new Error('The paired rain presentation is unavailable');
-    const turn={id:randomUUID(),kind,text,make_it_rain,revision:this.revision,abort:new AbortController(),events:[],started:this.now(),
+    const turn={id:randomUUID(),kind,text,make_it_rain,director:kind==='cohost'?this.cohostDirector:this.director,revision:this.revision,abort:new AbortController(),events:[],started:this.now(),
       timing:{kind,target_ms:kind==='donation'?15000:8000,transcription_ms:0,model_ms:null,first_reply_ms:null,total_ms:null,within_target:null}};this.turn=turn;this.lastTiming=turn.timing;
     try {
       if(audioPath){if(!this.whisper)throw new Error('Whisper is unavailable');const result=await this.whisper.transcribe({audioPath,signal:turn.abort.signal});this.check(turn);if(result.final!==true)throw new Error('Whisper final transcript required');text=result.text;turn.timing.transcription_ms=this.now()-turn.started;}
@@ -162,9 +166,9 @@ export class ConversationSession {
       // transaction IDs or invent donor/amount fields for hotmic turns.
       turn.popup=preparePopupDetails({kind,donation,text});
       turn.task=this.run(turn).catch(async error=>{
-        if(this.current(turn)){this.error=error.message;await this.stop().catch(()=>{});}
+        if(this.current(turn)){this.error=kind==='cohost'?'Cohost response could not finish':error.message;await this.stop().catch(()=>{});}
       }).finally(()=>{turn.timing.total_ms=this.now()-turn.started;if(this.turn===turn)this.turn=null;});
-      return {status:'accepted',turn_id:turn.id,transcript:text,transcription_kind:audioPath?'LOCAL_WHISPER':'TEXT_REPLAY',kind:'REAL_CHARACTERS'};
+      return {status:'accepted',turn_id:turn.id,...(kind==='cohost'?{}:{transcript:text}),transcription_kind:audioPath?'LOCAL_WHISPER':'TEXT_REPLAY',kind:'REAL_CHARACTERS'};
     }catch(error){if(this.turn===turn)this.turn=null;throw error;}
   }
   /**
@@ -220,7 +224,10 @@ export class ConversationSession {
       turn_id:turn.id};
   }
   async run(turn){
-    if(this.presentation)return this.runPresentation(turn);
+    if(this.presentation&&turn.kind!=='cohost')return this.runPresentation(turn);
+    // Persistent cohosts are already seated and visible. Keep them present
+    // between turns; prepare one line ahead while actual receipts own order.
+    if(this.presentation&&turn.kind==='cohost')await this.requirePresentationVisible(turn);
     let prior;
     if(turn.kind==='donation'){
       const read=await this.gateway.speak({actor:turn.readActor||'SHANNY',text:turn.text,delivery:'queue',session_id:this.scope.session_id,epoch:this.scope.epoch});
@@ -228,7 +235,7 @@ export class ConversationSession {
     }
     const generatedAt=this.now();
     let preparation;
-    const plan=await this.director.generate({kind:turn.kind,text:turn.text,history:this.history,
+    const plan=await turn.director.generate({kind:turn.kind,text:turn.text,history:this.history,
       hinges:this.hinges,readBy:turn.kind==='donation'?turn.readActor:null,
       signal:turn.abort.signal,
       onFirstLine:line=>{
@@ -262,7 +269,7 @@ export class ConversationSession {
     const read=turn.kind==='donation'?{actor:turn.readActor||'SHANNY',text:turn.text}:null;
     const readId=read?await this.queuePrepared(turn,read):null;
     const generatedAt=this.now();let early;
-    const plan=await this.director.generate({kind:turn.kind,text:turn.text,history:this.history,
+    const plan=await turn.director.generate({kind:turn.kind,text:turn.text,history:this.history,
       hinges:this.hinges,readBy:turn.kind==='donation'?turn.readActor:null,
       signal:turn.abort.signal,
       onFirstLine:line=>{this.check(turn);if(!early)early=this.queuePrepared(turn,line).then(id=>({id}),error=>({error}));}});
@@ -361,7 +368,7 @@ export class ConversationSession {
   }
   status(){return {mode:this.mode,session_id:this.scope?.session_id,mode_epoch:this.epoch,gateway_epoch:this.scope?.epoch,
     turn_busy:Boolean(this.turn),conversation_busy:Boolean(this.turn),active_audio:0,trace:this.trace,
-    history:this.history,last_audience_address:this.lastAudienceAddress,
+    history:this.history.map(({input,...line})=>line),last_audience_address:this.lastAudienceAddress,
     error:this.error,latency:this.lastTiming,real_characters:true,playback:'UNITY_AUDIO',qwen:'LOCAL_QWEN35_2B_CPU',
     speech:'PRIVATE_OMNIVOICE',whisper_available:Boolean(this.whisper),reaction_metrics:{sample_count:0},resume_count:0};}
 }
