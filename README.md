@@ -1,5 +1,20 @@
 # Shanny & Rev Live Puppet
 
+## Live cohost expansion
+
+The opt-in **Live cohost** mode adds continuous private microphone capture,
+Skyfall dialogue, persistent Shanny/Rev stage presence, human speech priority,
+and interruption protection for both native and buffered browser audio.
+The existing donation mode remains available; accepted pending donations stay
+queued while cohost is active. Start between performances and explicitly
+re-enable donations after leaving cohost mode.
+
+See [Live cohost setup and MSI rehearsal](docs/LIVE_COHOST.md) for the local
+Skyfall configuration, controls, test coverage and remaining hardware checks.
+No microphone or model route is activated just by adding this source.
+
+## Existing launcher and stage
+
 The producer uses **Producer Setup.exe**; models and inference stay on that computer.
 Its **Connect Buff** tab starts authenticated HTTPS testing and creates a tiny
 **Buff Launcher.url** for Buff's browser. Buff does not install Whisper, Python,

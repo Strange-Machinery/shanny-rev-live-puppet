@@ -6,6 +6,7 @@
  */
 const SOURCES=new Set(['youtube','streamlabs','streamelements']);
 export function preparePopupDetails({kind,donation,text}={}){
+  if(kind==='cohost')return Object.freeze({type:'cohost'});
   if(kind==='microphone')return Object.freeze({type:'hotmic'});
   if(kind!=='donation')throw new Error('Unknown popup origin');
   if(typeof text!=='string'||!text.trim()||text.length>1000)

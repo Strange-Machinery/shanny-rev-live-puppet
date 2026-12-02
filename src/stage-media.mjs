@@ -1,6 +1,7 @@
 import {createServer} from 'node:http';
 import {randomUUID,timingSafeEqual} from 'node:crypto';
 import {setTimeout as delay} from 'node:timers/promises';
+import {validateCohostGate} from './remote-web/http-stage-protocol.js';
 
 /** Signaling only. Camera/audio travel directly over encrypted WebRTC. */
 export async function createStageMedia({token,iceServers=[],now=Date.now,maxViewers=2,onStop=()=>{}}={}){
@@ -9,6 +10,7 @@ export async function createStageMedia({token,iceServers=[],now=Date.now,maxView
     if(!Array.isArray(server.urls)||!server.urls.length||server.urls.length>4||server.urls.some(u=>typeof u!=='string'||u.length>500||!/^turns?:|^stun:/.test(u)))throw new Error('Invalid ICE service');
   }
   const peers=new Map(),commands=new Map();let controlEpoch=0,closed=false,lastSource=0,sourceState='starting',presentationVisible=false,presentationMode='seated',popup=null,caption=null,presentationNonce=null,rainPlayback=null;
+  let cohostGate=null;
   const stopAnimations=()=>{controlEpoch++;presentationVisible=false;popup=null;caption=null;presentationNonce=null;rainPlayback=null;onStop();for(const c of commands.values())c.finish(new Error('Animation stopped'));commands.clear();};
   const animate=({targets,id,signal})=>new Promise((resolve,reject)=>{
     const presentation=['make_it_rain','seated_response','presentation_end'].includes(id);
@@ -37,6 +39,7 @@ export async function createStageMedia({token,iceServers=[],now=Date.now,maxView
     presentation_visible:presentationVisible&&now()-lastSource<5000,presentation_mode:presentationMode,
     popup:presentationVisible&&now()-lastSource<5000?popup:null,
     caption:presentationVisible&&now()-lastSource<5000?caption:null,
+    ...(cohostGate?{cohost_gate:{...cohostGate}}:{}),
     presentation_nonce:presentationVisible?presentationNonce:null,
     rain_audio:presentationVisible&&presentationMode==='rain'?rainPlayback?.state||'pending':null,
     obs_viewers:[...peers.values()].filter(p=>p.role==='obs'&&now()-p.seen<15000).length,
@@ -141,6 +144,9 @@ export async function createStageMedia({token,iceServers=[],now=Date.now,maxView
   server.requestTimeout=10000;server.headersTimeout=5000;server.maxConnections=8;
   await new Promise((r,j)=>{server.once('error',j);server.listen(0,'127.0.0.1',r);});
   return {url:'http://127.0.0.1:'+server.address().port,viewer,info,animate,stopAnimations,
+    // Muting the cohosts must not invalidate the native media transport or
+    // require the producer to restart the HTTP publisher after each sentence.
+    setCohostGate(value){cohostGate=validateCohostGate(value,cohostGate);return {...cohostGate};},
     /**
      * Synchronize donor TTS to the real OBS audio ended event rather than
      * merely estimating the song length from the native stage command.
@@ -203,12 +209,13 @@ export async function createStageMedia({token,iceServers=[],now=Date.now,maxView
     setPopup(details){
       if(presentationVisible||commands.size)throw new Error('Cannot change details during visible performance');
       if(details===null){popup=null;return;}
-      if(!details||!['hotmic','donation','test','celebration'].includes(details.type))
+      if(!details||!['hotmic','cohost','donation','test','celebration'].includes(details.type))
         throw new Error('Invalid public popup details');
       // Manual membership celebrations carry NO donor/payment identity.
       if(details.type==='celebration'){popup={type:'celebration'};return;}
       // Whitelist fields: no provider IDs, receipts, secrets or source objects.
       if(details.type==='hotmic'){popup={type:'hotmic'};return;}
+      if(details.type==='cohost'){popup={type:'cohost'};return;}
       if(typeof details.message!=='string'||details.message.length>1000)
         throw new Error('Invalid public popup message');
       if(details.type==='test'){popup={type:'test',message:details.message};return;}

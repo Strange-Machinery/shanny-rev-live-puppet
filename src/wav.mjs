@@ -4,7 +4,7 @@ export const SAMPLE_RATE = 48_000;
 const MAX_WAV_BYTES = 24 * 1024 * 1024;
 
 /** Strict PCM16/mono/48 kHz validation; never trust an arbitrary returned file. */
-export function inspectWav(input) {
+export function inspectWav(input,{allowedSampleRates=[SAMPLE_RATE]}={}) {
   const wav = Buffer.isBuffer(input) ? input : Buffer.from(input);
   if (wav.length < 44 || wav.length > MAX_WAV_BYTES ||
       wav.toString('ascii', 0, 4) !== 'RIFF' ||
@@ -40,13 +40,13 @@ export function inspectWav(input) {
   }
   if (offset !== wav.length) throw new Error('Incomplete WAV chunk or padding');
   if (!fmt || fmt.format !== 1 || fmt.channels !== 1 ||
-      fmt.rate !== SAMPLE_RATE || fmt.bits !== 16 ||
-      fmt.blockAlign !== 2 || fmt.bytesPerSec !== SAMPLE_RATE * 2 ||
+      !allowedSampleRates.includes(fmt.rate) || fmt.bits !== 16 ||
+      fmt.blockAlign !== 2 || fmt.bytesPerSec !== fmt.rate * 2 ||
       !dataBytes || dataBytes % 2 !== 0) {
     throw new Error('Expected PCM16 mono 48 kHz WAV with audio data');
   }
-  return { sample_rate_hz: SAMPLE_RATE, frames: dataBytes / 2,
-    duration_ms: (dataBytes / 2 / SAMPLE_RATE) * 1000 };
+  return { sample_rate_hz: fmt.rate, frames: dataBytes / 2,
+    duration_ms: (dataBytes / 2 / fmt.rate) * 1000 };
 }
 
 /** Short audible synthetic placeholder, not a voice clone or actual TTS. */

@@ -32,6 +32,17 @@ const subtitle=$('actor-caption'),subtitleActor=$('subtitle-actor'),subtitleWord
 const strap=$('painted-strap');
 let activePresentationNonce=null;
 let activeRainNonce=null;
+let cohostGateSeen=false,audioAllowed=false;
+function cohostAudioAllowed(status){
+  if(Object.prototype.hasOwnProperty.call(status||{},'cohost_gate'))cohostGateSeen=true;
+  if(status?.cohost_audio_allowed===false)return false;
+  const gate=status?.cohost_gate;
+  if(!gate)return !cohostGateSeen&&status?.popup?.type!=='cohost';
+  if(typeof gate.enabled!=='boolean'||typeof gate.allow_audio!=='boolean'||
+      !Number.isSafeInteger(gate.generation)||gate.generation<0)return false;
+  // A disabled control must not revive the last still-visible cohost frame.
+  return gate.enabled?gate.allow_audio:status?.popup?.type!=='cohost';
+}
 let publisher=null,publisherWanted=true,publisherNeedsClick=false,publisherStopping=false;
 let lastSourceNonce=null,lastSourceEpoch=null,lastSourceStatus=null,publisherSource=null,publisherTask=null;
 async function startPublisher(){
@@ -130,6 +141,7 @@ rainCue.onerror=()=>{
 };
 
 function hide(){
+  audioAllowed=false;
   activePresentationNonce=null;
   stopRain();
   scroller.reset();
@@ -144,6 +156,7 @@ function hide(){
   subtitleActor.textContent='';subtitleWords.textContent='';
 }
 function renderPresentation(visible,status){
+  audioAllowed=cohostAudioAllowed(status);
   if(sourceMode){
     if(Number.isSafeInteger(status?.control_epoch)){
       if(lastSourceEpoch!==null&&lastSourceEpoch!==status.control_epoch){
@@ -172,7 +185,7 @@ function renderPresentation(visible,status){
   label.textContent=view.heading;
   strap.hidden=!['hotmic','celebration'].includes(view.kind);
   strap.textContent=view.kind==='celebration'?'MEMBERSHIP BOMB · MONEY RAIN':
-    view.kind==='hotmic'?'LIVE RESPONSE':'';
+    view.kind==='hotmic'?view.heading:'';
   // All untrusted text uses textContent, never HTML or an interpolated URL.
   if(view.kind==='hotmic'||view.kind==='celebration'){
     // The native Shanny/Rev subtitle system is responsible for speech
@@ -186,7 +199,7 @@ function renderPresentation(visible,status){
     donor.textContent=view.donor;amount.textContent=view.amount;
     scrollText=view.message;
   }
-  const line=status?.caption;
+  const line=audioAllowed?status?.caption:null;
   if(line&&['SHANNY','REV'].includes(line.actor)&&typeof line.text==='string'&&line.text.trim()&&line.text.length<=1000){
     subtitle.dataset.actor=line.actor;
     subtitleActor.textContent=line.actor==='SHANNY'?'Shanny':'Rev';
@@ -208,7 +221,14 @@ function renderPresentation(visible,status){
       message.textContent=scrollText;
     }else scroller.show({text:scrollText,nonce:status?.presentation_nonce});
   }
-  video.muted=sourceMode;
+  video.muted=sourceMode||!audioAllowed;
+  if(!audioAllowed){
+    // Do not consume the persistent nonce while muted. The same visible
+    // cohost presentation needs an audible receipt when its next turn opens.
+    activePresentationNonce=null;stopRain();
+    if(video.paused)void video.play().catch(()=>{});
+    return;
+  }
   // The HTTP stream already contains the source soundtrack. Starting a second
   // HTML audio element here would double it and lose the shared media clock.
   if(httpMode){stopRain();if(video.paused)void video.play().catch(()=>{state.textContent='Click Enable sound to play the show.';});return;}
@@ -271,7 +291,7 @@ if(sourceMode){
   })().catch(error=>{state.textContent=error.message;});
 }else{
   if(watchMode){
-    $('sound').tabIndex=0;$('sound').onclick=()=>{video.muted=false;void video.play().catch(()=>{});};
+    $('sound').tabIndex=0;$('sound').onclick=()=>{video.muted=popup.hidden||!audioAllowed;void video.play().catch(()=>{});};
     $('reconnect').tabIndex=0;$('reconnect').onclick=()=>{void player.connect();};
   }
   void player.connect();

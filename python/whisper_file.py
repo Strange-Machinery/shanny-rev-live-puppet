@@ -2,13 +2,17 @@
 import argparse, json, os, sys, wave
 from pathlib import Path
 
+# Match the cohost upload boundary. Keep the actual WAV rate for the
+# recognizer's file decoder; this does not change voice-output validation.
+CAPTURE_SAMPLE_RATES = (16000, 22050, 24000, 32000, 44100, 48000, 96000)
+
 def transcribe(engine, audio_path):
     audio = Path(audio_path).resolve(strict=True)
     if audio.stat().st_size > 3_000_000:
         raise ValueError('Test WAV exceeds 3 MB')
     with wave.open(str(audio), 'rb') as handle:
-        if handle.getnchannels() != 1 or handle.getsampwidth() != 2 or handle.getframerate() not in (16000, 48000):
-            raise ValueError('Use PCM16 mono WAV at 16 or 48 kHz')
+        if handle.getnchannels() != 1 or handle.getsampwidth() != 2 or handle.getframerate() not in CAPTURE_SAMPLE_RATES:
+            raise ValueError('Use PCM16 mono WAV at a supported microphone sample rate')
         duration = handle.getnframes() / handle.getframerate()
         if not 0 < duration <= 30:
             raise ValueError('Test one final utterance of at most 30 seconds')

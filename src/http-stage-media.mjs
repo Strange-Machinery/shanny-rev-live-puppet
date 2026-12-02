@@ -1,6 +1,6 @@
 import {spawn as nodeSpawn} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
-import {sanitizePresentation,validEpoch} from './remote-web/http-stage-protocol.js';
+import {sanitizePresentation,validEpoch,validateCohostGate} from './remote-web/http-stage-protocol.js';
 
 /**
  * Opt-in, single-publisher browser-media bridge. The public side only reads
@@ -215,11 +215,15 @@ export function createHttpStageMedia({enabled=false,ffmpegPath='ffmpeg',limits:o
   if(limits.maxRingBytes<limits.maxFragmentBytes||limits.maxInputQueuedBytes<limits.maxChunkBytes||limits.maxBufferSeconds<=limits.targetBufferSeconds)throw new Error('Inconsistent HTTP stage limits');
   let epoch=randomUUID(),state=enabled?'idle':'disabled',closed=false,publisher=null,init=null,mime=null,fragments=[],ringBytes=0,nextFragment=0,lastError=null,lastMediaAt=null;
   let presentationEvents=[],presentationBytes=0,nextPresentation=0;
+  let cohostGate=null;
   const receivers=new Map(),children=new Set(),rainCues=new Map();
   const publicManifest=()=>({transport:'http-fmp4',state,stream_epoch:epoch,mime_type:mime,
     audio_present:Boolean(init),first_sequence:fragments[0]?.sequence??null,latest_sequence:fragments.at(-1)?.sequence??null,
     fragments:fragments.map(({data,...rest})=>rest),max_chunk_bytes:limits.maxChunkBytes,
     presentation_events:presentationEvents.map(({bytes,...event})=>event),
+    // Authoritative current control is independent of the recorded timeline.
+    // Receivers use both to suppress speech already buffered before barge-in.
+    ...(cohostGate?{cohost_gate:{...cohostGate}}:{}),
     // A shared FFmpeg input origin preserves inter-track offsets. The browser
     // records cue times on its recording clock; deployment must verify capture
     // clock alignment. Never claim measured physical speaker audibility.
@@ -265,6 +269,7 @@ export function createHttpStageMedia({enabled=false,ffmpegPath='ffmpeg',limits:o
   const timer=setInterval(sweep,1000);timer.unref();
   return {
     limits:Object.freeze({...limits}),
+    setCohostGate(value){cohostGate=validateCohostGate(value,cohostGate);return {...cohostGate};},
     openPublisher({mime_type}={}){
       assertEnabled();if(publisher)fail('publisher_busy','A publisher is already active',409);
       if(children.size>=2)fail('packager_restarting','Wait for the previous media packager to exit',429);

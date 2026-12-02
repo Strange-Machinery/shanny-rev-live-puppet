@@ -14,3 +14,8 @@
 }
 .rain-now:not(:disabled):active{transform:translateY(2px);box-shadow:inset 0 2px #fff7,0 2px 0 #264d13}
 #rain-now-status{color:#c3dfaa;font-size:13px;margin:0 0 8px}
+
+#cohost-controls[data-active="true"]{border-color:#a5e5d5}
+#cohost-status{padding:12px 14px;border-left:3px solid #a5e5d5;background:#131b24;color:#ecfff9}
+.cohost-privacy{font-size:14px}
+#cohost-mute{background:#f4d49a}
